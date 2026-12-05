@@ -9,39 +9,30 @@ The generator leaves the kit in the original repo. You can use it from a local c
 
 ## Quick start
 
-You'll need Go 1.27.4 (`GOTOOLCHAIN=go1.27.4`) and MySQL 8.4.
+Use Go 1.27.4 (the Makefile defaults to `GOTOOLCHAIN=go1.27.4`) and MySQL 8.4. Run `make` to list the targets.
 
 ```bash
-docker compose up -d mysql
-cp .env.example .env
-# Set JWT_HMAC_SECRET, API_KEY_SECRET, and WEBHOOK_SECRET (at least 32 bytes each),
-# plus API_KEY_ID, API_KEY_OWNER, and WEBHOOK_KEY_ID. There are no default secrets in the code.
-
-set -a && source .env && set +a
-go run ./cmd/migrate
-go run ./cmd/api
+make demo
 ```
 
-In a second terminal, load the same env file and start the worker.
+For the default setup, install `python3`, `curl`, and Docker with Compose. `make demo` creates `.env` if needed and starts MySQL through Compose. It applies migrations, starts the API and worker, and runs the example client. It stops the API and worker when it finishes. `make env` writes random secrets to `.env` without printing them. `make rates` calls the public rate APIs without a database.
+
+To run the processes yourself with Compose MySQL:
 
 ```bash
-set -a && source .env && set +a
-go run ./cmd/worker
+make env
+make db-up
+make migrate
+make run
 ```
 
-In a third terminal, load the same env file and run the example client.
+Run `make run-worker` in a second terminal. Run `make call` in a third to try the API.
 
-```bash
-set -a && source .env && set +a
-TOKEN=$(go run ./cmd/minttoken)
-API_URL=http://127.0.0.1:8080 TOKEN="$TOKEN" \
-  API_KEY="$API_KEY_ID.$API_KEY_SECRET" \
-  go run ./examples/callapi
-```
+Compose binds MySQL to `127.0.0.1:3306`. To use your own server, export a non-empty `MYSQL_DSN` before running the commands and skip `make db-up`. A DSN that's only in `.env` won't make `make demo` skip Docker. With an external server, the demo needs a TCP DSN and a local `mysql` client. You can set `MYSQL_CLIENT` to its path. In either setup, include `parseTime=true` in the DSN and keep `multiStatements` and `clientFoundRows` disabled.
 
-`SHUTDOWN_TIMEOUT` defaults to 25s. The worker refuses to start unless the timeout exceeds the time budget for one outbox publish and two writes (mark and release). That budget is 20s by default.
+`SHUTDOWN_TIMEOUT` defaults to 25s. The worker requires a timeout longer than the budget for one outbox publish and two writes (mark and release). The budget defaults to 20s.
 
-`docker compose` binds MySQL to `127.0.0.1:3306`. If you don't have Docker, point `MYSQL_DSN` at an existing MySQL 8.4 server. Keep `parseTime=true` and leave `multiStatements` and `clientFoundRows` disabled.
+See the [development guide](docs/development.md) for the service layout and recipes.
 
 ## Checks
 

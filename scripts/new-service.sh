@@ -45,6 +45,8 @@ mkdir -p "$target/.github/workflows"
 cp "$root/scripts/templates/Dockerfile" "$target/Dockerfile"
 cp "$root/scripts/templates/ci.yml" "$target/.github/workflows/ci.yml"
 cp "$root/scripts/templates/README.md" "$target/README.md"
+mkdir -p "$target/scripts"
+cp "$root/scripts/dev.sh" "$target/scripts/dev.sh"
 
 python3 - "$target" "$module" "$kit" "$kit_version" <<'PY'
 import os

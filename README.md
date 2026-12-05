@@ -18,6 +18,7 @@ The repo has two modules.
 - [When to use this template](#when-to-use-this-template)
 - [Comparison with other Go repos](#comparison-with-other-go-repos)
 - [Quick start](#quick-start)
+- [Development guide](service/docs/development.md)
 - [Create a new service](#create-a-new-service)
 - [Architecture](#architecture)
 - [Authentication and security](#authentication-and-security)
@@ -111,46 +112,30 @@ Star counts are from December 5, 2026. These repos solve different problems, so 
 
 ## Quick start
 
-You'll need Go 1.26 or later (CI uses 1.27.4) and MySQL 8.4.
+You'll need Go 1.26 or later and MySQL 8.4. The Makefile defaults to Go 1.27.4, which CI also uses. Run `make` to list the targets.
 
 ```bash
 git clone https://github.com/thanh-tan-mit/hi-golang-template.git
 cd hi-golang-template
-
-docker compose up -d mysql
-cp .env.example .env
-# Set JWT_HMAC_SECRET, API_KEY_SECRET, WEBHOOK_SECRET (at least 32 bytes each,
-# for example with `openssl rand -hex 32`), plus API_KEY_ID, API_KEY_OWNER, and WEBHOOK_KEY_ID.
-
-set -a && source .env && set +a
-go run ./service/cmd/migrate
-go run ./service/cmd/api
+make demo
 ```
 
-In a second terminal, load the same env file and start the worker.
+For the default setup, install `python3`, `curl`, and Docker with Compose. `make demo` creates `.env` if needed and starts MySQL through Compose. It applies migrations, starts the API and worker, and runs the example client with a fresh idempotency key. It stops the API and worker when it finishes. The example creates an order, retries the request, reads and cancels the order, fetches the rate board, and sends a signed webhook.
+
+To run the processes yourself with Compose MySQL:
 
 ```bash
-set -a && source .env && set +a
-go run ./service/cmd/worker
+make env
+make db-up
+make migrate
+make run
 ```
 
-In a third terminal, run through the full flow. The example creates an order, retries the request, reads and cancels the order, fetches the rate board, and sends a signed webhook.
+Run `make run-worker` in a second terminal. Run `make call` in a third to try the API. `make token` runs `cmd/minttoken` to print a demo JWT. See the [sample requests](service/examples/requests.http).
 
-```bash
-set -a && source .env && set +a
-TOKEN=$(go run ./service/cmd/minttoken)
-API_URL=http://127.0.0.1:8080 TOKEN="$TOKEN" \
-  API_KEY="$API_KEY_ID.$API_KEY_SECRET" \
-  go run ./service/examples/callapi
-```
+To use your own MySQL server, export a non-empty `MYSQL_DSN` before running the commands and skip `make db-up`. A DSN that's only in `.env` won't make `make demo` skip Docker. With an external server, the demo needs a TCP DSN and a local `mysql` client. You can set `MYSQL_CLIENT` to its path. In either setup, include `parseTime=true` in the DSN and keep `multiStatements` and `clientFoundRows` disabled.
 
-To see just the public API calls, run this example. It needs no database.
-
-```bash
-go run ./service/examples/publicrates
-```
-
-If you don't have Docker, point `MYSQL_DSN` at an existing MySQL 8.4 server. The DSN must include `parseTime=true`. Leave `multiStatements` and `clientFoundRows` disabled. `cmd/minttoken` just prints a demo JWT. The API has no endpoint for issuing tokens. See [service/examples/requests.http](service/examples/requests.http) for sample requests.
+`make env` writes random secrets to `.env` without printing them. `make rates` calls the public rate APIs without a database. See the [development guide](service/docs/development.md) for the service layout and recipes.
 
 ## Create a new service
 
@@ -167,7 +152,7 @@ Leave `KIT_VERSION` unset to work on `kit` and the service together. The script 
 ## Architecture
 
 ```text
-go.work                      # local development, CI sets GOWORK=off
+go.work                      # CI tests use it; vet, lint, vuln, build do not
 kit/                         # module .../hi-golang-template/kit
   apperr config logging lifecycle
   httpjson httpsec httpserver httpclient ginx telemetry
@@ -176,6 +161,7 @@ kit/                         # module .../hi-golang-template/kit
   database idempotency outbox resilience
 service/                     # module .../hi-golang-template/service
   cmd/                       # api worker migrate minttoken
+  docs/
   examples/                  # callapi publicrates gormtx requests.http
   internal/
     bootstrap/               # the only place that wires dependencies
@@ -187,6 +173,7 @@ service/                     # module .../hi-golang-template/service
     webhook/
   architecture_test.go
 scripts/new-service.sh
+scripts/dev.sh
 ```
 
 ### Dependency direction

@@ -4,7 +4,18 @@ export GOTOOLCHAIN ?= go1.27.4
 LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 VULN := golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
+# scripts/dev.sh implements the run targets. It detects this layout and the
+# layout written by scripts/new-service.sh (service module at the repo root).
+.DEFAULT_GOAL := help
+
+.PHONY: help env db-up db-down migrate run run-worker token rates call cmd demo
 .PHONY: fmt fmt-check vet test test-race test-integration test-live lint vuln build
+
+help env db-up db-down migrate run run-worker token rates call demo:
+	@bash scripts/dev.sh $@
+
+cmd:
+	@bash scripts/dev.sh cmd $(CMD)
 
 # This checkout has kit/ and service/. A repo from scripts/new-service.sh is
 # the service module itself and has no kit/go.mod.
