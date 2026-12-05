@@ -1,0 +1,44 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - depguard
+    - errcheck
+    - errorlint
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  settings:
+    depguard:
+      rules:
+        # Keep this list the same as domainForbidden in service/architecture_test.go.
+        # Who may import whom (feature to feature, adapter to adapter, kit to
+        # service) is not repeated here. architecture_test.go is the only check.
+        domain-no-framework:
+          files:
+            - "**/domain/**"
+          deny:
+            - pkg: github.com/gin-gonic/gin
+              desc: domain stays free of Gin
+            - pkg: gorm.io/
+              desc: domain stays free of GORM
+            - pkg: database/sql
+              desc: domain stays free of SQL
+            - pkg: net/http
+              desc: domain stays free of HTTP
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - bodyclose
+
+formatters:
+  enable:
+    - gofmt

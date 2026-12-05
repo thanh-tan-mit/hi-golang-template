@@ -1,0 +1,8 @@
+.git
+.env
+*.md
+coverage.out
+bin
+dist
+service/examples
+examples

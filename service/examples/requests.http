@@ -1,0 +1,43 @@
+@host = http://127.0.0.1:8080
+@token = replace-with-minttoken-output
+@apiKey = keyid.secret
+
+### Create an order. Idempotency-Key is required.
+POST {{host}}/v1/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+Idempotency-Key: example-key-1
+
+{
+  "base_currency": "USD",
+  "quote_currency": "VND",
+  "amount": "10"
+}
+
+### Read the order with an API key. Replace the id.
+GET {{host}}/v1/orders/00000000-0000-4000-8000-000000000001
+X-API-Key: {{apiKey}}
+
+### Cancel. The caller must own the order and hold role customer.
+POST {{host}}/v1/orders/00000000-0000-4000-8000-000000000001/cancel
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{}
+
+### Rate board. Prices come from the public providers.
+GET {{host}}/v1/rates/board
+Authorization: Bearer {{token}}
+
+### HMAC webhook. The signature headers are produced by kit/auth/signature.SignRequest,
+### not by this file. See examples/callapi.
+POST {{host}}/v1/webhooks/events
+Content-Type: application/json
+X-Key-Id: partner
+X-Timestamp: 0
+X-Nonce: replace-with-16-plus-token
+X-Signature: replace-with-hex-hmac
+
+{
+  "event": "ping"
+}
