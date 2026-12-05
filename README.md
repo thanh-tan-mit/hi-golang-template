@@ -4,130 +4,114 @@
 ![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Template cho backend service bằng Go, tập trung vào những chỗ hay hỏng khi chạy thật: request bị gửi lại, event bị mất, tắt pod giữa chừng, lẫn danh tính người gọi, và cấu trúc code rối dần theo thời gian.
+A Go backend template for problems that come up in production. Requests get retried, events go missing, pods shut down in the middle of work, caller identities get mixed up, and package boundaries get harder to maintain over time.
 
-*A Go backend template focused on the failure modes that show up in production: duplicate requests, lost events, unsafe shutdown, mixed-up caller identity and eroding package boundaries.*
+The repo has two modules.
 
-Repo gồm hai module:
+- `kit/` is a shared library you install with `go get`. It has no ORM dependency. `kit/go.mod` requires Gin, which only `kit/ginx` imports within the kit.
+- `service/` is a sample HTTP API and worker built with Gin, GORM, and MySQL. Copy it to start a new service.
 
-- `kit/` là thư viện dùng chung, cài bằng `go get`, không phụ thuộc Gin hay GORM.
-- `service/` là service mẫu (HTTP API và worker) dùng Gin, GORM và MySQL, để copy ra thành service mới.
+## Table of contents
 
-## Mục lục
-
-- [Vấn đề repo này giải quyết](#vấn-đề-repo-này-giải-quyết)
-- [Lợi thế](#lợi-thế)
-- [Khi nào nên dùng, khi nào không](#khi-nào-nên-dùng-khi-nào-không)
-- [So sánh với các repo cùng chủ đề](#so-sánh-với-các-repo-cùng-chủ-đề)
+- [Problems this repo addresses](#problems-this-repo-addresses)
+- [What you get](#what-you-get)
+- [When to use this template](#when-to-use-this-template)
+- [Comparison with other Go repos](#comparison-with-other-go-repos)
 - [Quick start](#quick-start)
-- [Tạo service mới](#tạo-service-mới)
-- [Kiến trúc](#kiến-trúc)
-- [Xác thực và bảo mật](#xác-thực-và-bảo-mật)
-- [Design pattern được dùng](#design-pattern-được-dùng)
-- [Nguyên lý Go được áp dụng](#nguyên-lý-go-được-áp-dụng)
-- [Dùng kit trong service đang có](#dùng-kit-trong-service-đang-có)
-- [Vận hành](#vận-hành)
-- [Giới hạn hiện tại](#giới-hạn-hiện-tại)
+- [Create a new service](#create-a-new-service)
+- [Architecture](#architecture)
+- [Authentication and security](#authentication-and-security)
+- [Design patterns](#design-patterns)
+- [Go principles](#go-principles)
+- [Use the kit in an existing service](#use-the-kit-in-an-existing-service)
+- [Operations](#operations)
+- [Current limitations](#current-limitations)
+- [References](#references)
+- [Contributing and license](#contributing-and-license)
 
-## Vấn đề repo này giải quyết
+## Problems this repo addresses
 
-### 1. Mỗi service copy một bản `logger`, `http client`, rồi lệch nhau
+### 1. Copies of the logger and HTTP client drift apart
 
-Copy thư mục `pkg/` sang service mới rất nhanh, nhưng sửa một lỗi thì phải nhớ sửa ở mọi bản copy, và sau vài tháng không còn bản nào giống bản nào.
+Copying the `logger` and `http client` from `pkg/` into a new service is quick. Fixing a bug means remembering to patch every copy, and after a few months each one looks different. Shared code lives in the separately versioned `kit` module. Services upgrade with `go get`, and the generator leaves `kit` in the original repo.
 
-**Cách xử lý:** phần dùng chung nằm trong module `kit` có version riêng. Service nâng cấp bằng `go get`, script tạo service không copy `kit`.
+### 2. A feature change touches too many directories
 
-### 2. Sửa một tính năng phải mở rất nhiều thư mục
+Top-level layers (`controllers/`, `services/`, `repositories/`) scatter a feature across the repo, and `service.go` keeps growing. Here, everything for `order` lives under `internal/order`, with separate packages for the `domain`, use cases, and adapters.
 
-Chia tầng toàn cục (`controllers/`, `services/`, `repositories/`) làm một tính năng bị rải khắp repo, còn file `service.go` thì phình dần.
+### 3. Package rules live only in the docs
 
-**Cách xử lý:** chia theo tính năng. Mọi thứ của `order` nằm dưới `internal/order`, bên trong tách `domain`, use case và adapter.
+A direct import of another feature's repository can slip through review. Once that happens, the boundaries start to erode. `service/architecture_test.go` checks imports in every `.go` file except `_test.go` files and fails on disallowed dependencies. New directories count as adapters by default, so a different directory name won't bypass the check.
 
-### 3. Quy tắc kiến trúc chỉ nằm trong tài liệu
+### 4. A client retry creates a second order
 
-Ai đó import thẳng repository của tính năng khác, review sót, và ranh giới mất dần.
+When the network drops, a client may retry a request the backend already handled. The service stores the `Idempotency-Key` per caller in the same transaction as the business data. A retry gets the original response. Reusing the key with different content is rejected. `TestFiftyConcurrentDuplicatesRunOnce` sends 50 requests concurrently and checks that the mutation runs once.
 
-**Cách xử lý:** `service/architecture_test.go` đọc import của mọi file và làm test fail khi sai chiều. Thư mục mới mặc định bị coi là adapter, nên không thể lách bằng cách đặt tên khác.
+### 5. An event goes missing after a database write
 
-### 4. Client gửi lại request và tạo hai đơn hàng
+If the process dies after writing to the database and before publishing, the event is lost. Publishing first can send an event for data that later rolls back. The transactional outbox writes the event in the same transaction as the data. The relay publishes it later, and the consumer uses an inbox table to avoid applying a redelivered event twice (`TestRedeliveryAfterCrashAppliesOnce`).
 
-Mạng chập chờn, client retry, backend không biết đó là cùng một yêu cầu.
+### 6. A deploy stalls events or uses up attempts
 
-**Cách xử lý:** `Idempotency-Key` được lưu cùng transaction với dữ liệu nghiệp vụ, theo từng người gọi. Gửi lại thì nhận response cũ, cùng key nhưng khác nội dung thì bị từ chối. Test `TestFiftyConcurrentDuplicatesRunOnce` gửi 50 request đồng thời và mutation chỉ chạy một lần.
+If a pod gets `SIGTERM` mid-batch, unpublished events can stay claimed until the lease expires and lose an attempt. The relay stops starting publishes on shutdown and releases unpublished events without counting an attempt (`TestCancelMidBatchReleasesTheRest`, `TestRepeatedShutdownDoesNotDeadLetter`). The worker refuses to start if `SHUTDOWN_TIMEOUT` is too short.
 
-### 5. Ghi database xong thì mất event
+### 7. Different auth methods can mix up callers
 
-Ghi DB rồi mới publish message: process chết ở giữa là event biến mất. Publish trước thì ngược lại, event đi mà dữ liệu bị rollback.
+An API key named `alice` and a JWT with subject `alice` represent different identities. Comparing the `subject` alone can let one caller read the other's data. Every auth method returns a `Principal`, and `CallerID()` uses both issuer and subject (`TestAPIKeyDoesNotShareJWTOrder`).
 
-**Cách xử lý:** transactional outbox. Event được ghi cùng transaction, relay publish sau. Consumer dùng bảng inbox để khi nhận lại thì không áp dụng hai lần (`TestRedeliveryAfterCrashAppliesOnce`).
+### 8. A slow external API can take down the service
 
-### 6. Deploy làm event bị treo hoặc bị tính là thất bại
+Outbound requests can hang without a timeout. Retrying writes can repeat a mutation, and SSRF can turn an outbound client into a way to reach the internal network. `kit/httpclient` sets a timeout, caps retries, and blocks internal addresses. It retries writes only with an `Idempotency-Key`. The sample service adds a circuit breaker, a cache, and fallback across multiple exchange rate providers.
 
-Pod nhận `SIGTERM` khi đang xử lý một batch, các event chưa gửi bị giữ lại đến hết lease và mất một lượt thử.
+### 9. Setting up a new service takes days
 
-**Cách xử lý:** relay không bắt đầu publish thêm sau khi nhận tín hiệu tắt, trả lại event chưa gửi mà không tính lượt thử (`TestCancelMidBatchReleasesTheRest`, `TestRepeatedShutdownDoesNotDeadLetter`). Worker không khởi động nếu `SHUTDOWN_TIMEOUT` quá ngắn.
+Run `scripts/new-service.sh` to get a repo with CI, linting, a Makefile, a Dockerfile, docker-compose, an `.env.example`, and a test for package boundaries.
 
-### 7. Nhiều kiểu đăng nhập, lẫn người này với người khác
+### 10. Bad configuration only surfaces at runtime
 
-API key tên `alice` và JWT subject `alice` là hai danh tính khác nhau. Nếu chỉ so `subject`, người này đọc được dữ liệu người kia.
+The service reads configuration once at startup and validates it immediately. A missing secret or one shorter than 32 bytes stops the process from starting. The code has no default secrets, and logs automatically redact sensitive fields.
 
-**Cách xử lý:** mọi phương thức xác thực trả về cùng một `Principal`, và `CallerID()` được tính từ cặp issuer và subject (`TestAPIKeyDoesNotShareJWTOrder`).
+## What you get
 
-### 8. API bên ngoài chậm kéo sập cả service
+- The sample handles failures beyond basic CRUD. Integration tests run against a real MySQL instance and cover idempotency, outbox, inbox, and graceful shutdown.
+- Tests enforce package boundaries so new contributors don't have to memorize the rules.
+- Dependencies are wired by hand in `internal/bootstrap`. You can follow the wiring from `main` without a DI framework.
+- `kit` has no ORM dependency. Only `kit/ginx` imports Gin within the kit. The sample service also uses Gin. The rest uses `net/http` and `database/sql`.
+- Files are short enough to review easily, and each package has one job.
+- The examples call real public APIs (Coinbase, ER-API, Frankfurter) without requiring a signup.
+- CI runs linting, race tests, govulncheck, and gitleaks.
 
-Gọi API ngoài không timeout, retry cả request ghi, hoặc bị lợi dụng để gọi vào mạng nội bộ (SSRF).
+## When to use this template
 
-**Cách xử lý:** `kit/httpclient` có timeout, retry có giới hạn (request ghi chỉ retry khi có `Idempotency-Key`) và chặn địa chỉ nội bộ. Service mẫu thêm circuit breaker, cache và fallback qua nhiều nhà cung cấp tỷ giá.
-
-### 9. Dựng service mới mất nhiều ngày
-
-**Cách xử lý:** một lệnh `scripts/new-service.sh` cho ra repo có sẵn CI, lint, Makefile, Dockerfile, docker-compose, `.env.example` và test ranh giới.
-
-### 10. Cấu hình sai chỉ lộ ra khi đã chạy
-
-**Cách xử lý:** cấu hình được đọc một lần lúc start và kiểm tra ngay. Thiếu secret hoặc secret dưới 32 byte thì process không khởi động. Không có secret mặc định trong code. Log tự che các trường nhạy cảm.
-
-## Lợi thế
-
-- **Có xử lý lỗi thực tế, không chỉ CRUD.** Idempotency, outbox, inbox, shutdown an toàn đều có integration test chạy trên MySQL thật.
-- **Ranh giới được máy kiểm.** Người mới vào dự án không cần thuộc lòng quy tắc.
-- **Ít "phép thuật".** Dependency được nối bằng tay trong `internal/bootstrap`, không có DI framework, đọc từ `main` là lần ra được.
-- **Không khoá framework.** `kit` không phụ thuộc ORM. Gin chỉ xuất hiện ở `kit/ginx` và service mẫu, phần còn lại làm việc với `net/http` và `database/sql`.
-- **File ngắn, dễ review.** Mỗi package một việc.
-- **Ví dụ gọi API public thật** (Coinbase, ER-API, Frankfurter), chạy được ngay không cần đăng ký.
-- **Lint, race test, govulncheck và gitleaks** có sẵn trong CI.
-
-## Khi nào nên dùng, khi nào không
-
-| Nên dùng khi | Nên chọn thứ khác khi |
+| Use it when | Consider something else when |
 |---|---|
-| Service có ghi dữ liệu quan trọng: đơn hàng, thanh toán, số dư | Chỉ là CLI hoặc một tool nhỏ, layout phẳng là đủ |
-| Có publish event và không được phép mất | Service CRUD ngắn hạn, không cần outbox |
-| Nhiều người cùng sửa, cần giữ cấu trúc | Bạn muốn framework sinh code đầy đủ từ file mô tả API |
-| Đang chạy Gin, GORM, MySQL | Bạn cần PostgreSQL ngay: phần SQL hiện viết cho MySQL 8.4 |
+| The service writes important data such as orders, payments, or balances | It's a CLI or a small tool and a flat layout is enough |
+| The service publishes events and can't afford to lose them | It's a short-lived CRUD service that doesn't need an outbox |
+| Several people work on the code and need to keep the structure consistent | You want a framework that generates the full service from an API spec |
+| You already use Gin, GORM, and MySQL | You need PostgreSQL now. The SQL is written for MySQL 8.4 |
 
-## So sánh với các repo cùng chủ đề
+## Comparison with other Go repos
 
-Số star lấy ngày 05/12/2026. Mỗi repo giải một bài toán khác nhau, bảng này giúp bạn chọn đúng.
+Star counts are from December 5, 2026. These repos solve different problems, so pick the one that fits what you're building.
 
-| Repo | Star | Họ tập trung vào | Nên chọn khi |
+| Repo | Stars | Focus | Choose it when |
 |---|---|---|---|
-| [golang-standards/project-layout](https://github.com/golang-standards/project-layout) | ~56.8k | Danh mục cách đặt thư mục (không phải chuẩn chính thức của Go) | Muốn tham khảo tên thư mục |
-| [zeromicro/go-zero](https://github.com/zeromicro/go-zero) | ~33.5k | Framework web và RPC, có `goctl` sinh code, nhiều cơ chế chịu tải | Muốn một framework trọn gói |
-| [go-kit/kit](https://github.com/go-kit/kit) | ~27.4k | Bộ toolkit viết microservice | Cần tách transport và endpoint rất rõ |
-| [go-kratos/kratos](https://github.com/go-kratos/kratos) | ~26.0k | Framework microservice theo hướng API-first với Protobuf | Hệ thống chủ yếu là gRPC |
-| [bxcodec/go-clean-arch](https://github.com/bxcodec/go-clean-arch) | ~10.2k | Ví dụ Clean Architecture | Muốn học Clean Architecture qua một ví dụ gọn |
-| [Melkeydev/go-blueprint](https://github.com/Melkeydev/go-blueprint) | ~9.0k | CLI dựng khung dự án, chọn framework và database | Muốn bắt đầu thật nhanh với stack tự chọn |
-| [evrone/go-clean-template](https://github.com/evrone/go-clean-template) | ~7.7k | Template Clean Architecture, nhiều loại server (REST, gRPC, AMQP, NATS) | Cần nhiều transport trong một template |
-| [ThreeDotsLabs/wild-workouts](https://github.com/ThreeDotsLabs/wild-workouts-go-ddd-example) | ~6.5k | Ví dụ DDD và CQRS kèm loạt bài viết | Nghiệp vụ phức tạp, muốn học DDD |
-| [amitshekhariitbhu/go-backend-clean-architecture](https://github.com/amitshekhariitbhu/go-backend-clean-architecture) | ~6.2k | Clean Architecture với Gin, MongoDB, JWT | Stack dùng MongoDB |
-| [ardanlabs/service](https://github.com/ardanlabs/service) | ~4.1k | Starter kit chạy trên Kubernetes, đi kèm khoá học | Muốn học thiết kế service trên Kubernetes |
+| [golang-standards/project-layout](https://github.com/golang-standards/project-layout) | ~56.8k | An unofficial catalog of Go directory conventions | You want a reference for directory names |
+| [zeromicro/go-zero](https://github.com/zeromicro/go-zero) | ~33.5k | Web and RPC framework with `goctl` code generation and several mechanisms for handling load | You want a full framework |
+| [go-kit/kit](https://github.com/go-kit/kit) | ~27.4k | Toolkit for building microservices | You need a clear separation between transports and endpoints |
+| [go-kratos/kratos](https://github.com/go-kratos/kratos) | ~26.0k | API-first microservice framework using Protobuf | Your system is mostly gRPC |
+| [bxcodec/go-clean-arch](https://github.com/bxcodec/go-clean-arch) | ~10.2k | Clean Architecture example | You want to learn Clean Architecture from a small example |
+| [Melkeydev/go-blueprint](https://github.com/Melkeydev/go-blueprint) | ~9.0k | CLI that scaffolds a project with your choice of framework and database | You want a quick start with a stack you choose |
+| [evrone/go-clean-template](https://github.com/evrone/go-clean-template) | ~7.7k | Clean Architecture template with several types of servers (REST, gRPC, AMQP, NATS) | You need multiple transports in one template |
+| [ThreeDotsLabs/wild-workouts](https://github.com/ThreeDotsLabs/wild-workouts-go-ddd-example) | ~6.5k | DDD and CQRS example with a series of articles | You have complex business logic and want to learn DDD |
+| [amitshekhariitbhu/go-backend-clean-architecture](https://github.com/amitshekhariitbhu/go-backend-clean-architecture) | ~6.2k | Clean Architecture with Gin, MongoDB, and JWT | Your stack uses MongoDB |
+| [ardanlabs/service](https://github.com/ardanlabs/service) | ~4.1k | Kubernetes starter kit with an accompanying course | You want to learn service design on Kubernetes |
 
-**`hi-golang-template` đặt trọng tâm khác:** độ an toàn khi ghi dữ liệu và publish event, nhiều kiểu xác thực dùng chung một mô hình danh tính, và ranh giới package được ép bằng test. Đổi lại, đây là repo mới, chưa có cộng đồng và chưa được kiểm chứng ở quy mô lớn như các repo trên.
+`hi-golang-template` focuses on safe data writes and event publishing, a shared identity model across auth methods, and package boundaries enforced by tests. This repo is new, has no community yet, and lacks the large-scale track record of the repos above.
 
 ## Quick start
 
-Cần Go 1.26 trở lên (CI dùng 1.27.4) và MySQL 8.4.
+You'll need Go 1.26 or later (CI uses 1.27.4) and MySQL 8.4.
 
 ```bash
 git clone https://github.com/thanh-tan-mit/hi-golang-template.git
@@ -135,22 +119,22 @@ cd hi-golang-template
 
 docker compose up -d mysql
 cp .env.example .env
-# Điền JWT_HMAC_SECRET, API_KEY_SECRET, WEBHOOK_SECRET (mỗi cái ít nhất 32 byte,
-# ví dụ `openssl rand -hex 32`), cùng API_KEY_ID, API_KEY_OWNER, WEBHOOK_KEY_ID.
+# Set JWT_HMAC_SECRET, API_KEY_SECRET, WEBHOOK_SECRET (at least 32 bytes each,
+# for example with `openssl rand -hex 32`), plus API_KEY_ID, API_KEY_OWNER, and WEBHOOK_KEY_ID.
 
 set -a && source .env && set +a
 go run ./service/cmd/migrate
 go run ./service/cmd/api
 ```
 
-Mở terminal khác, nạp cùng file env:
+In a second terminal, load the same env file and start the worker.
 
 ```bash
 set -a && source .env && set +a
 go run ./service/cmd/worker
 ```
 
-Terminal thứ ba, gọi thử toàn bộ luồng (tạo đơn, gửi lại, đọc, huỷ, bảng tỷ giá, webhook có chữ ký):
+In a third terminal, run through the full flow. The example creates an order, retries the request, reads and cancels the order, fetches the rate board, and sends a signed webhook.
 
 ```bash
 set -a && source .env && set +a
@@ -160,15 +144,15 @@ API_URL=http://127.0.0.1:8080 TOKEN="$TOKEN" \
   go run ./service/examples/callapi
 ```
 
-Chỉ muốn xem cách gọi API public, không cần database:
+To see just the public API calls, run this example. It needs no database.
 
 ```bash
 go run ./service/examples/publicrates
 ```
 
-Không có Docker thì trỏ `MYSQL_DSN` tới một MySQL 8.4 sẵn có. DSN phải có `parseTime=true`, không được bật `multiStatements` hay `clientFoundRows`. Request mẫu nằm trong [service/examples/requests.http](service/examples/requests.http). `cmd/minttoken` chỉ in JWT demo, API không có endpoint phát token.
+If you don't have Docker, point `MYSQL_DSN` at an existing MySQL 8.4 server. The DSN must include `parseTime=true`. Leave `multiStatements` and `clientFoundRows` disabled. `cmd/minttoken` just prints a demo JWT. The API has no endpoint for issuing tokens. See [service/examples/requests.http](service/examples/requests.http) for sample requests.
 
-## Tạo service mới
+## Create a new service
 
 ```bash
 KIT_VERSION=v0.1.0 scripts/new-service.sh ../my-service github.com/you/my-service
@@ -176,14 +160,14 @@ cd ../my-service
 make fmt-check vet test-race lint vuln build
 ```
 
-Script cần `bash` và `python3`. Có `KIT_VERSION` thì `go.mod` require bản `kit` đã phát hành, nên CI và `docker build` của service mới chạy độc lập.
+The script needs `bash` and `python3`. With `KIT_VERSION` set, `go.mod` requires that released version of `kit`, so the new service's CI and `docker build` can run independently.
 
-Bỏ `KIT_VERSION` khi bạn muốn sửa `kit` và service cùng lúc: `go.mod` sẽ có `replace` trỏ tới thư mục `kit/` trên máy bạn. Chế độ này chỉ build được trên máy có thư mục đó.
+Leave `KIT_VERSION` unset to work on `kit` and the service together. The script adds a `replace` in `go.mod` pointing to your local `kit/` directory. That setup only builds on a machine with that directory.
 
-## Kiến trúc
+## Architecture
 
 ```text
-go.work                      # dev local, CI đặt GOWORK=off
+go.work                      # local development, CI sets GOWORK=off
 kit/                         # module .../hi-golang-template/kit
   apperr config logging lifecycle
   httpjson httpsec httpserver httpclient ginx telemetry
@@ -194,18 +178,18 @@ service/                     # module .../hi-golang-template/service
   cmd/                       # api worker migrate minttoken
   examples/                  # callapi publicrates gormtx requests.http
   internal/
-    bootstrap/               # nơi duy nhất nối các phần
-    config/                  # nơi đọc biến môi trường của service
+    bootstrap/               # the only place that wires dependencies
+    config/                  # reads the service's environment variables
     migrate/
-    order/                   # một tính năng
+    order/                   # one feature
       domain/ constants/ httpapi/ mysqlstore/ consumer/
-    marketrate/              # tính năng gọi API ngoài
+    marketrate/              # feature that calls external APIs
     webhook/
   architecture_test.go
 scripts/new-service.sh
 ```
 
-### Chiều phụ thuộc
+### Dependency direction
 
 ```mermaid
 flowchart LR
@@ -217,12 +201,12 @@ flowchart LR
   service["service/"] --> kit["kit/"]
 ```
 
-- `domain` không import adapter, `net/http`, `database/sql`, Gin hay GORM.
-- Feature root chỉ import `domain` và `constants` của chính nó, không import adapter, `config` hay `bootstrap`.
-- Adapter không import adapter khác và không import tính năng khác.
-- Tính năng không import lẫn nhau. `kit` không import `service`.
+- `domain` doesn't import adapters, `net/http`, `database/sql`, Gin, or GORM.
+- A feature root imports only its own `domain` and `constants` from the internal tree. It can't import adapters, `config`, or `bootstrap`.
+- Adapters can't import other adapters or other features.
+- Features can't import each other. `kit` can't import `service`.
 
-### Luồng tạo đơn
+### Order creation flow
 
 ```mermaid
 sequenceDiagram
@@ -234,100 +218,100 @@ sequenceDiagram
   participant W as worker
   C->>H: POST /v1/orders + Idempotency-Key
   H->>U: CreateCommand
-  U->>DB: Lookup key (đã xong thì trả response cũ)
-  U->>R: lấy tỷ giá
-  U->>DB: một transaction: key, order, outbox
+  U->>DB: Look up key (return the original response if complete)
+  U->>R: Fetch exchange rate
+  U->>DB: Write key, order, and outbox in one transaction
   H-->>C: 201
   W->>DB: claim event
-  W->>W: publish, consumer ghi inbox
-  W->>DB: đánh dấu sent
+  W->>W: Publish, consumer writes to inbox
+  W->>DB: Mark as sent
 ```
 
-### Code để ở đâu
+### Where code goes
 
-| Việc | Chỗ |
+| Code | Location |
 |---|---|
-| Rule nghiệp vụ, trạng thái, tiền (`decimal`) | `internal/<feature>/domain` |
-| Use case | `internal/<feature>/*.go` |
-| Interface mà tính năng cần | `internal/<feature>/ports.go` |
-| HTTP, JSON request và response | `internal/<feature>/httpapi` |
+| Business rules, state, and money (`decimal`) | `internal/<feature>/domain` |
+| Use cases | `internal/<feature>/*.go` |
+| Interfaces the feature needs | `internal/<feature>/ports.go` |
+| HTTP, JSON requests and responses | `internal/<feature>/httpapi` |
 | MySQL, GORM | `internal/<feature>/mysqlstore` |
-| Nhận event | `internal/<feature>/consumer` |
-| Hằng số | `internal/<feature>/constants` |
-| Nối dependency | `internal/bootstrap` |
-| Biến môi trường | `internal/config` |
-| Dùng lại giữa nhiều service | `kit/` |
+| Event consumers | `internal/<feature>/consumer` |
+| Constants | `internal/<feature>/constants` |
+| Dependency wiring | `internal/bootstrap` |
+| Environment variables | `internal/config` |
+| Code shared across services | `kit/` |
 
-Thêm một tính năng: tạo `internal/<tên>/`, viết `domain` trước, rồi use case và `ports.go`, sau đó adapter, cuối cùng nối trong `bootstrap`. `make test` sẽ báo ngay nếu import sai chiều.
+To add a feature, create `internal/<feature>/`. Start with `domain`, then add the use cases and `ports.go`. Write the adapters and wire everything in `bootstrap`. `make test` will flag imports that go in the wrong direction.
 
-## Xác thực và bảo mật
+## Authentication and security
 
-| Phương thức | Package | Trong service mẫu |
+| Method | Package | In the sample service |
 |---|---|---|
-| JWT (theo hướng dẫn RFC 8725) | `kit/auth/jwtauth` | Có |
-| OIDC (Google và các IdP khác) | `kit/auth/oidcauth` | Có, bật khi đặt `OIDC_ISSUER` |
-| API key | `kit/auth/apikey` | Có |
-| HMAC request signature, chống replay | `kit/auth/signature` | Có, cho webhook |
-| Session cookie | `kit/auth/session` | Chỉ có package |
-| Basic auth + argon2id | `kit/auth/password` | Chỉ có package |
-| TOTP (2FA) | `kit/auth/totp` | Chỉ có package |
-| mTLS | `kit/auth/mtls` | Chỉ có package |
-| gRPC interceptor | `kit/auth/grpcauth` | Chỉ có package |
+| JWT (following RFC 8725) | `kit/auth/jwtauth` | Yes |
+| OIDC (Google and other IdPs) | `kit/auth/oidcauth` | Yes. Setting `OIDC_ISSUER` also requires `OIDC_AUDIENCE` and `OIDC_GRANTS`. |
+| API key | `kit/auth/apikey` | Yes |
+| HMAC request signing with replay protection | `kit/auth/signature` | Yes, for webhooks |
+| Session cookie | `kit/auth/session` | Package only |
+| Basic auth + argon2id | `kit/auth/password` | Package only |
+| TOTP (2FA) | `kit/auth/totp` | Package only |
+| mTLS | `kit/auth/mtls` | Package only |
+| gRPC interceptor | `kit/auth/grpcauth` | Package only |
 
-Các package "chỉ có package" đã có unit test nhưng chưa được nối vào service mẫu.
+The methods marked "Package only" have unit tests and aren't wired into the sample service.
 
-Bảo vệ khác:
+### Other protections
 
-- Security header, request id, giới hạn kích thước body, rate limit.
-- CORS và chống CSRF có trong `kit/httpsec` cho ứng dụng dùng cookie.
-- Phân quyền theo scope và role. Chủ sở hữu được kiểm trong use case, id của người khác trả về "not found".
-- OIDC không tin `scope` hay `roles` trong token của IdP, quyền được cấp qua `OIDC_GRANTS`.
-- Chống SSRF khi gọi ra ngoài.
-- Container chạy user không phải root trên image distroless.
+- Security headers, request IDs, body size limits, and rate limiting.
+- CORS and CSRF protection in `kit/httpsec` for apps that use cookies.
+- Scope- and role-based authorization. The use case checks ownership and returns "not found" for an ID that belongs to another caller.
+- OIDC ignores `scope` and `roles` in the IdP token. Permissions come from `OIDC_GRANTS`.
+- SSRF protection for outbound requests.
+- The container runs as a non-root user on a distroless image.
 
-Chi tiết ở [SECURITY.md](SECURITY.md).
+See [SECURITY.md](SECURITY.md) for details.
 
-## Design pattern được dùng
+## Design patterns
 
-| Pattern | Ở đâu | Để làm gì |
+| Pattern | Where | What it does |
 |---|---|---|
-| Ports and adapters | `ports.go` và các adapter | Use case test được mà không cần HTTP hay database |
-| Repository | `order/mysqlstore` | Gom SQL vào một chỗ |
-| Strategy | mỗi nhà cung cấp tỷ giá | Thêm nhà cung cấp không sửa use case |
-| Decorator | `marketrate/decorate.go` | Thêm cache, circuit breaker, log quanh một nguồn |
-| Chain of responsibility | `auth.NewChain`, fallback tỷ giá | Thử lần lượt đến khi có nơi xử lý được |
-| Middleware | `httpsec.Chain` | Bảo vệ HTTP một lần cho cả router |
-| Transactional outbox và inbox | `kit/outbox` | Không mất event, không áp dụng hai lần |
-| Idempotency key | `kit/idempotency` | Retry an toàn |
-| Circuit breaker | `kit/resilience` | Ngừng gọi dependency đang lỗi |
+| Ports and adapters | `ports.go` and the adapters | Lets you test use cases without HTTP or a database |
+| Repository | `order/mysqlstore` | Keeps the SQL in one place |
+| Strategy | Each exchange rate provider | Lets you add a provider without changing the use case |
+| Decorator | `marketrate/decorate.go` | Wraps a source with a cache, circuit breaker, and logging |
+| Chain of responsibility | `auth.NewChain`, exchange rate fallback | Tries each handler in turn until one can handle the request |
+| Middleware | `httpsec.Chain` | Applies HTTP protections once for the whole router |
+| Transactional outbox and inbox | `kit/outbox` | Keeps events from getting lost or being applied twice |
+| Idempotency key | `kit/idempotency` | Makes retries safe |
+| Circuit breaker | `kit/resilience` | Stops calls to a failing dependency |
 
-## Nguyên lý Go được áp dụng
+## Go principles
 
-Theo [Effective Go](https://go.dev/doc/effective_go) và [Go Proverbs](https://go-proverbs.github.io/).
+These follow [Effective Go](https://go.dev/doc/effective_go) and [Go Proverbs](https://go-proverbs.github.io/).
 
-| Nguyên lý | Cách áp dụng |
+| Principle | How it's used |
 |---|---|
-| The bigger the interface, the weaker the abstraction | Interface nhỏ, khai báo ở nơi dùng |
-| Make the zero value useful | `outbox.Store{}`, `idempotency.Store{}` dùng được ngay |
-| Errors are values | `kit/apperr` phân loại lỗi và giữ nguyên nhân gốc |
-| Clear is better than clever | Nối dependency bằng tay, không DI framework |
-| Truyền `context` xuyên suốt | Timeout và huỷ được tôn trọng từ HTTP tới SQL |
-| Goroutine nào cũng có người quản lý | `kit/lifecycle` start và stop các thành phần |
+| The bigger the interface, the weaker the abstraction | Keep interfaces small and declare them where they're used |
+| Make the zero value useful | `outbox.Store{}` and `idempotency.Store{}` are usable as they are |
+| Errors are values | `kit/apperr` classifies errors and preserves the original cause |
+| Clear is better than clever | Wire dependencies by hand without a DI framework |
+| Pass `context` through the call chain | Timeouts and cancellation carry through from HTTP to SQL |
+| Give every goroutine an owner | `kit/lifecycle` starts and stops components |
 
-## Dùng kit trong service đang có
+## Use the kit in an existing service
 
-Không cần copy cả template. Lấy từng package:
+You can install the kit and use individual packages without copying the template.
 
 ```bash
 go get github.com/thanh-tan-mit/hi-golang-template/kit@v0.1.0
 ```
 
-1. **Config:** một struct với tag `env`, gọi `kit/config.Load` lúc start.
-2. **Log:** `logging.New` trả `*slog.Logger`, dùng `InfoContext` để có `trace_id`.
-3. **HTTP:** giữ router hiện tại, bọc bằng `httpsec.Chain`. Đưa `/livez` và `/readyz` vào `RateLimitConfig.SkipPaths`.
-4. **Auth:** `auth.NewChain` rồi `ginx.RequireAuth`. So chủ sở hữu bằng `principal.CallerID()`, không so `Subject`.
-5. **Database:** `database.Open`.
-6. **Outbox trong transaction GORM** (xem `service/examples/gormtx`):
+1. Define a config struct with `env` tags and call `kit/config.Load` at startup.
+2. Create a `*slog.Logger` with `logging.New`. Use `InfoContext` to include the `trace_id`.
+3. Keep your router and wrap it in `httpsec.Chain`. Add `/livez` and `/readyz` to `RateLimitConfig.SkipPaths`.
+4. Set up auth with `auth.NewChain` followed by `ginx.RequireAuth`. Compare ownership with `principal.CallerID()`. `Subject` alone is insufficient.
+5. Open the database with `database.Open`.
+6. To write to the outbox in a GORM transaction, use the pattern in `service/examples/gormtx`.
 
    ```go
    err := gormDB.Transaction(func(tx *gorm.DB) error {
@@ -345,7 +329,7 @@ go get github.com/thanh-tan-mit/hi-golang-template/kit@v0.1.0
    })
    ```
 
-   `idempotency.Store.Execute` tự mở transaction, đừng bọc thêm một transaction GORM bên ngoài. Trong callback, mở GORM trên `*sql.Tx` được truyền vào:
+   `idempotency.Store.Execute` opens its own transaction. Leave it outside any outer GORM transaction. In the callback, open GORM on the supplied `*sql.Tx`.
 
    ```go
    gormTx, err := gorm.Open(mysql.New(mysql.Config{
@@ -353,44 +337,45 @@ go get github.com/thanh-tan-mit/hi-golang-template/kit@v0.1.0
    }), &gorm.Config{})
    ```
 
-7. **Trace:** `telemetry.Setup` lúc start, `telemetry.InstrumentHandler` và `telemetry.InstrumentClient`.
-8. **Worker:** `outbox.NewRelay`, kèm vòng dọn `idempotency.Store.DeleteExpired`, `outbox.Store.DeleteSent`, `outbox.Inbox.DeleteOlder`.
+7. Call `telemetry.Setup` at startup, then use `telemetry.InstrumentHandler` and `telemetry.InstrumentClient` for tracing.
+8. Create the worker with `outbox.NewRelay` and add a cleanup loop that calls `idempotency.Store.DeleteExpired`, `outbox.Store.DeleteSent`, and `outbox.Inbox.DeleteOlder`.
 
-Bảng cần tạo nằm ở `kit/idempotency/schema.sql` và `kit/outbox/schema.sql`.
+The table definitions are in `kit/idempotency/schema.sql` and `kit/outbox/schema.sql`.
 
-## Vận hành
+## Operations
 
-**Shutdown.** `SHUTDOWN_TIMEOUT` mặc định 25s. Worker yêu cầu giá trị này dài hơn một lần publish cộng hai lần ghi (mặc định 20s).
+`SHUTDOWN_TIMEOUT` defaults to 25s. The worker requires enough time for one publish and two writes. The default budget for those operations is 20s, and the timeout must exceed it.
 
-**Outbox.** Relay claim event bằng `SELECT ... FOR UPDATE SKIP LOCKED`, theo thứ tự `seq` do MySQL cấp, kèm claim token và lease tính bằng giờ database. Giao nhận là at-least-once. Thứ tự được giữ theo từng aggregate: event cũ chưa gửi xong thì event mới của cùng aggregate phải chờ.
+The outbox relay claims events with `SELECT ... FOR UPDATE SKIP LOCKED`, ordered by the MySQL-assigned `seq`. Each claim has a token and a lease based on the database clock. Delivery is at least once. Events stay in order within each aggregate. A newer event waits until the older event for the same aggregate has been sent.
 
-Event vượt `MaxAttempts` được đánh `dead`. Một event `dead` vẫn chặn các event sau của cùng aggregate để không áp dụng sai thứ tự, nên hãy cảnh báo theo trạng thái này và đưa lại hàng đợi bằng `Redrive`.
+Events are marked `dead` when their attempts reach `MaxAttempts`. A `dead` event still blocks later events for the same aggregate to preserve their order. Alert on that status and use `Redrive` to put the event back on the queue.
 
-**Dọn dữ liệu.** Worker xoá key hết hạn, outbox đã gửi và inbox cũ hơn 24 giờ, mỗi vòng tối đa 500 dòng.
+The worker deletes expired keys, sent outbox entries, and inbox entries older than 24 hours. Each of the three deletes can remove up to 500 rows per cleanup pass.
 
-**Rate limit.** `RATE_LIMIT_RPS` (mặc định 20) và `RATE_LIMIT_BURST` (mặc định 40), tính riêng từng process. Chạy sau load balancer thì đặt `TRUSTED_PROXY_CIDRS`, nếu không mọi client dùng chung một bucket.
+Rate limits apply per process. `RATE_LIMIT_RPS` defaults to 20 and `RATE_LIMIT_BURST` defaults to 40. Set `TRUSTED_PROXY_CIDRS` if you're behind a load balancer. Otherwise, all clients share one bucket.
 
-**Migration.** Chạy bằng lệnh riêng `cmd/migrate`. API và worker không tự migrate.
+Run migrations separately with `cmd/migrate`. The API and worker don't run them automatically.
 
-**Kiểm tra.**
+### Checks
 
 ```bash
 make fmt-check vet test-race lint vuln build
+docker compose exec mysql mysql -uroot -e 'CREATE DATABASE IF NOT EXISTS app_test'
 MYSQL_TEST_DSN='root:@tcp(127.0.0.1:3306)/app_test?parseTime=true&charset=utf8mb4&loc=UTC' make test-integration
-make test-live   # gọi API public thật
+make test-live   # calls real public APIs
 ```
 
-## Giới hạn hiện tại
+## Current limitations
 
-- `kit/idempotency` và `kit/outbox` ở mức **experimental**: API và schema có thể đổi trước v1.
-- Phần SQL viết cho MySQL 8.4, chưa hỗ trợ database khác.
-- Chưa có load test và chưa có số liệu production.
-- Rate limit không chia sẻ giữa các instance.
-- Outbox không phải exactly-once, consumer cần inbox hoặc tự chống trùng.
-- Mã tiền đúng định dạng nhưng không nhà cung cấp nào hỗ trợ sẽ trả 503.
-- `docker-compose.yml` cho root không mật khẩu, chỉ dùng cho máy dev.
+- `kit/idempotency` and `kit/outbox` are experimental. Their APIs and schemas may change before v1.
+- The SQL is written for MySQL 8.4. Other databases aren't supported yet.
+- There are no load tests or production metrics yet.
+- Rate limits aren't shared across instances.
+- Outbox delivery isn't exactly once. Consumers need an inbox or their own deduplication.
+- A validly formatted currency code that none of the providers supports returns 503.
+- `docker-compose.yml` allows root access without a password. Use it only on a development machine.
 
-## Tài liệu tham khảo
+## References
 
 - [Organizing a Go module](https://go.dev/doc/modules/layout)
 - [Package names](https://go.dev/blog/package-names)
@@ -400,8 +385,8 @@ make test-live   # gọi API public thật
 - [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)
 - [RFC 8725: JWT Best Current Practices](https://www.rfc-editor.org/rfc/rfc8725)
 
-## Đóng góp và license
+## Contributing and license
 
-Góp ý qua issue hoặc pull request. Lỗi bảo mật xin báo riêng theo [SECURITY.md](SECURITY.md).
+Open an issue or pull request with feedback. Report security issues privately by following [SECURITY.md](SECURITY.md).
 
-Phát hành theo [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
